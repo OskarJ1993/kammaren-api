@@ -11,19 +11,12 @@ import { optionalAuth } from "./middleware/auth.js";
 import authRouter from "./routes/auth.js";
 import mediaRouter from "./routes/media.js";
 
-app.use("/v1/media", mediaRouter);
-app.use(optionalAuth);
-app.use("/v1/auth", authRouter);
-app.use("/v1/moderation", moderationRouter);
-app.use("/v1/rooms", listingsRouter);
-app.use("/v1/listings", messagesRouter);
-
-
 dotenv.config();
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "2mb" }));
+app.use(optionalAuth);
 
 const port = Number(process.env.PORT) || 3000;
 
@@ -37,12 +30,12 @@ app.get("/health", async (_req, res) => {
   }
 });
 
-// TODO: Montera routes när de skapas:
-// app.use("/v1/auth", authRouter);
-// app.use("/v1/rooms", listingsRouter);
-// app.use("/v1/listings", messagesRouter);
-// app.use("/v1/media", mediaRouter);
-// app.use("/v1/moderation", moderationRouter);
+// Routes
+app.use("/v1/auth", authRouter);
+app.use("/v1/rooms", listingsRouter);
+app.use("/v1/listings", messagesRouter);
+app.use("/v1/media", mediaRouter);
+app.use("/v1/moderation", moderationRouter);
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
