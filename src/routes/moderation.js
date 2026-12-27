@@ -9,6 +9,16 @@ const router = Router();
 
 const REPORT_ESCALATION_THRESHOLD = 3;
 const ALLOWED_QUEUE_STATUSES = new Set(["open", "resolved", "dismissed"]);
+const MAX_THUMBNAIL_BASE64_CHARS = 2_800_000; // ~2 MB JPEG i base64
+
+function sanitizeThumbnailBase64(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const stripped = trimmed.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, "");
+  if (stripped.length > MAX_THUMBNAIL_BASE64_CHARS) return null;
+  return stripped;
+}
 
 // POST /v1/moderation/reports
 router.post("/reports", async (req, res) => {
@@ -18,6 +28,9 @@ router.post("/reports", async (req, res) => {
     const details = String(req.body?.details ?? "").trim();
     const targetType = String(req.body?.targetType ?? "general").trim().toLowerCase();
     const targetId = String(req.body?.targetId ?? targetTitle).trim();
+    const thumbnailBase64 = sanitizeThumbnailBase64(req.body?.thumbnailBase64);
+    const thumbnailMimeType =
+      String(req.body?.thumbnailMimeType ?? "image/jpeg").trim() || "image/jpeg";
 
     if (!targetTitle || !reason) {
       return res.status(400).json({ error: "targetTitle and reason are required." });
@@ -54,12 +67,19 @@ router.post("/reports", async (req, res) => {
         reportCount,
         escalated: false,
         autoSuspended: false,
+        thumbnailReceived: Boolean(thumbnailBase64),
       });
     }
 
     const verdict = await moderateWithGemini({
       kind: isStreamOrVideo ? "mass_reported_stream" : "report",
       text: isStreamOrVideo ? combinedReports : details || reason,
+      image: thumbnailBase64
+        ? {
+            mimeType: thumbnailMimeType,
+            data: thumbnailBase64,
+          }
+        : null,
       metadata: {
         reportId: id,
         targetType,
@@ -68,6 +88,7 @@ router.post("/reports", async (req, res) => {
         reason,
         reportCount,
         reporterUserId,
+        hasThumbnail: Boolean(thumbnailBase64),
       },
     });
 
@@ -109,6 +130,7 @@ router.post("/reports", async (req, res) => {
       reportCount,
       escalated: true,
       autoSuspended: autoSuspend,
+      thumbnailAnalyzed: Boolean(thumbnailBase64),
       moderation: verdict,
     });
   } catch (err) {
