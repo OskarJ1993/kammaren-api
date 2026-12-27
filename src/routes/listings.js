@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { Router } from "express";
 import { pool } from "../db.js";
 import { moderateWithGemini } from "../services/geminiModeration.js";
+import { recordModerationOutcome } from "../services/moderationQueue.js";
 
 const router = Router();
 
@@ -35,6 +36,8 @@ function mapListingRow(row) {
     description: row.description,
     imageUploadKey: row.image_upload_key,
     isSold: Boolean(row.is_sold),
+    isFlagged: Boolean(row.is_flagged),
+    isSuspended: Boolean(row.is_suspended),
   };
 }
 
@@ -43,7 +46,10 @@ router.get("/:roomId/listings", async (req, res) => {
   try {
     const { roomId } = req.params;
     const { rows } = await pool.query(
-      `SELECT * FROM listings WHERE room_id = $1 ORDER BY created_at DESC`,
+      `SELECT * FROM listings
+       WHERE room_id = $1
+         AND is_suspended = FALSE
+       ORDER BY created_at DESC`,
       [roomId]
     );
     res.json(rows.map(mapListingRow));
@@ -75,12 +81,27 @@ router.post("/:roomId/listings", async (req, res) => {
     const cleanTitle = title.trim();
     const cleanDescription = String(description).trim();
     const combinedText = `${cleanTitle}\n${cleanDescription}`;
+    const id = `lst_${crypto.randomUUID()}`;
+    const userId = req.user?.id ?? null;
 
     // 1. Snabb regelkoll (0 ms)
     if (containsBlockedListingContent(combinedText)) {
-      return res.status(422).json({
-        error: "Blocked by automated safety screening. Remove payment/credential requests and try again.",
+      const ruleVerdict = {
+        action: "block",
         category: "scam",
+        riskScore: 1,
+        reason: "Blocked by automated safety screening. Remove payment/credential requests and try again.",
+      };
+      await recordModerationOutcome({
+        targetType: "listing",
+        targetId: id,
+        targetTitle: cleanTitle,
+        verdict: ruleVerdict,
+      });
+
+      return res.status(422).json({
+        error: ruleVerdict.reason,
+        category: ruleVerdict.category,
       });
     }
 
@@ -92,11 +113,18 @@ router.post("/:roomId/listings", async (req, res) => {
         roomId,
         type,
         priceSEK: Math.max(0, Number(priceSEK) || 0),
-        userId: req.user?.id ?? null,
+        userId,
       },
     });
 
     if (verdict?.action === "block") {
+      await recordModerationOutcome({
+        targetType: "listing",
+        targetId: id,
+        targetTitle: cleanTitle,
+        verdict,
+      });
+
       return res.status(422).json({
         error: verdict.reason || "Listing blocked by AI safety moderation.",
         category: verdict.category || "safety",
@@ -104,15 +132,15 @@ router.post("/:roomId/listings", async (req, res) => {
     }
 
     const normalizedType = type === "buy" ? "buy" : "sell";
-    const id = `lst_${crypto.randomUUID()}`;
-    const userId = req.user?.id ?? null;
+    const isFlagged = verdict?.action === "flag";
 
     const { rows } = await pool.query(
       `INSERT INTO listings (
          id, room_id, type, title, price_sek, location, condition,
-         seller_handle, owner_user_id, description, image_upload_key, is_sold
+         seller_handle, owner_user_id, description, image_upload_key,
+         is_sold, is_flagged, is_suspended, moderation_reason
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE, $12, FALSE, $13)
        RETURNING *`,
       [
         id,
@@ -126,11 +154,20 @@ router.post("/:roomId/listings", async (req, res) => {
         userId,
         cleanDescription,
         imageUploadKey,
+        isFlagged,
+        String(verdict?.reason || ""),
       ]
     );
 
+    await recordModerationOutcome({
+      targetType: "listing",
+      targetId: id,
+      targetTitle: cleanTitle,
+      verdict,
+    });
+
     const responsePayload = mapListingRow(rows[0]);
-    if (verdict?.action === "flag") {
+    if (isFlagged) {
       responsePayload.moderationFlagged = true;
       responsePayload.moderationCategory = verdict.category || "flag";
     }
