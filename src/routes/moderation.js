@@ -7,6 +7,7 @@ import { recordModerationOutcome } from "../services/moderationQueue.js";
 const router = Router();
 
 const REPORT_ESCALATION_THRESHOLD = 3;
+const ALLOWED_QUEUE_STATUSES = new Set(["open", "resolved", "dismissed"]);
 
 // POST /v1/moderation/reports
 router.post("/reports", async (req, res) => {
@@ -131,6 +132,62 @@ router.get("/queue", async (req, res) => {
   } catch (err) {
     console.error("GET moderation queue error:", err);
     res.status(500).json({ error: "Could not fetch moderation queue." });
+  }
+});
+
+// POST /v1/moderation/queue/:id/resolve
+router.post("/queue/:id/resolve", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const status = String(req.body?.status ?? "resolved").trim().toLowerCase();
+    const unsuspend = Boolean(req.body?.unsuspend ?? false);
+
+    if (!ALLOWED_QUEUE_STATUSES.has(status)) {
+      return res.status(400).json({
+        error: "Invalid status. Use open, resolved, or dismissed.",
+      });
+    }
+
+    const { rows } = await pool.query(
+      `UPDATE moderation_queue
+       SET status = $2,
+           is_suspended = CASE WHEN $3 THEN FALSE ELSE is_suspended END,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [id, status, unsuspend]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ error: "Queue item not found." });
+    }
+
+    const item = rows[0];
+
+    if (unsuspend && item.target_id) {
+      if (item.target_type === "listing") {
+        await pool.query(
+          `UPDATE listings
+           SET is_suspended = FALSE,
+               is_flagged = FALSE
+           WHERE id = $1`,
+          [item.target_id]
+        );
+      } else if (item.target_type === "message") {
+        await pool.query(
+          `UPDATE listing_messages
+           SET is_suspended = FALSE,
+               is_flagged = FALSE
+           WHERE id = $1`,
+          [item.target_id]
+        );
+      }
+    }
+
+    res.json({ ok: true, item });
+  } catch (err) {
+    console.error("POST resolve queue error:", err);
+    res.status(500).json({ error: "Could not resolve queue item." });
   }
 });
 
