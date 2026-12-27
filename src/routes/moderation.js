@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { Router } from "express";
 import { pool } from "../db.js";
 import { moderateWithGemini } from "../services/geminiModeration.js";
+import { recordModerationOutcome } from "../services/moderationQueue.js";
 
 const router = Router();
 
@@ -13,7 +14,7 @@ router.post("/reports", async (req, res) => {
     const targetTitle = String(req.body?.targetTitle ?? "").trim();
     const reason = String(req.body?.reason ?? "").trim();
     const details = String(req.body?.details ?? "").trim();
-    const targetType = String(req.body?.targetType ?? "general").trim().toLowerCase(); // "listing", "chat", "post", "live", "video", "general"
+    const targetType = String(req.body?.targetType ?? "general").trim().toLowerCase();
     const targetId = String(req.body?.targetId ?? targetTitle).trim();
 
     if (!targetTitle || !reason) {
@@ -24,12 +25,13 @@ router.post("/reports", async (req, res) => {
     const reporterUserId = req.user?.id ?? null;
 
     await pool.query(
-      `INSERT INTO reports (id, reporter_user_id, target_title, reason, details)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [id, reporterUserId, targetTitle, reason, details]
+      `INSERT INTO reports (
+         id, reporter_user_id, target_type, target_id, target_title, reason, details
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [id, reporterUserId, targetType, targetId, targetTitle, reason, details]
     );
 
-    // Räkna anmälningar mot samma mål senaste timmen
     const { rows: countRows } = await pool.query(
       `SELECT COUNT(*)::int AS report_count,
               STRING_AGG(reason || ': ' || details, E'\n') AS combined_reports
@@ -43,7 +45,6 @@ router.post("/reports", async (req, res) => {
     const combinedReports = countRows[0]?.combined_reports ?? (details || reason);
     const isStreamOrVideo = targetType === "live" || targetType === "video";
 
-    // För live/video: eskalera till Gemini först när tröskeln nås
     if (isStreamOrVideo && reportCount < REPORT_ESCALATION_THRESHOLD) {
       return res.status(201).json({
         ok: true,
@@ -54,7 +55,6 @@ router.post("/reports", async (req, res) => {
       });
     }
 
-    // Triage rapporten med Gemini AI
     const verdict = await moderateWithGemini({
       kind: isStreamOrVideo ? "mass_reported_stream" : "report",
       text: isStreamOrVideo ? combinedReports : details || reason,
@@ -72,13 +72,29 @@ router.post("/reports", async (req, res) => {
     const autoSuspend =
       isStreamOrVideo &&
       (verdict?.action === "block" || (reportCount >= 5 && Number(verdict?.riskScore) >= 0.7));
+    const isFlagged = Boolean(verdict?.action === "flag" || autoSuspend || verdict?.action === "block");
+
+    await pool.query(
+      `UPDATE reports
+       SET is_flagged = $2,
+           is_suspended = $3
+       WHERE id = $1`,
+      [id, isFlagged, autoSuspend]
+    );
+
+    await recordModerationOutcome({
+      targetType,
+      targetId,
+      targetTitle,
+      verdict,
+      reportCount,
+      autoSuspend,
+    });
 
     if (autoSuspend) {
       console.warn(
         `[AUTO-SUSPEND] ${targetType} "${targetTitle}" (${reportCount} reports) category=${verdict.category} score=${verdict.riskScore} reason="${verdict.reason}"`
       );
-      // När du lägger till live_streams/videos-tabeller kan du pausa dem här:
-      // await pool.query(`UPDATE live_streams SET is_suspended = TRUE WHERE id = $1`, [targetId]);
     } else if (verdict?.action === "block" || verdict?.category === "grooming_risk") {
       console.warn(
         `[HIGH PRIORITY REPORT] ${id} target="${targetTitle}" category=${verdict.category} score=${verdict.riskScore} reason="${verdict.reason}"`
@@ -96,6 +112,25 @@ router.post("/reports", async (req, res) => {
   } catch (err) {
     console.error("POST report error:", err);
     res.status(500).json({ error: "Could not save report." });
+  }
+});
+
+// GET /v1/moderation/queue
+router.get("/queue", async (req, res) => {
+  try {
+    const status = String(req.query?.status ?? "open").trim().toLowerCase();
+    const { rows } = await pool.query(
+      `SELECT *
+       FROM moderation_queue
+       WHERE ($1 = 'all' OR status = $1)
+       ORDER BY is_suspended DESC, risk_score DESC, created_at DESC
+       LIMIT 100`,
+      [status]
+    );
+    res.json({ items: rows });
+  } catch (err) {
+    console.error("GET moderation queue error:", err);
+    res.status(500).json({ error: "Could not fetch moderation queue." });
   }
 });
 
