@@ -3,6 +3,7 @@ import { Router } from "express";
 import { pool } from "../db.js";
 import { moderateWithGemini } from "../services/geminiModeration.js";
 import { recordModerationOutcome } from "../services/moderationQueue.js";
+import { requireModerator } from "../middleware/requireModerator.js";
 
 const router = Router();
 
@@ -116,8 +117,8 @@ router.post("/reports", async (req, res) => {
   }
 });
 
-// GET /v1/moderation/queue
-router.get("/queue", async (req, res) => {
+// GET /v1/moderation/queue (admin/moderator only)
+router.get("/queue", requireModerator, async (req, res) => {
   try {
     const status = String(req.query?.status ?? "open").trim().toLowerCase();
     const { rows } = await pool.query(
@@ -135,8 +136,8 @@ router.get("/queue", async (req, res) => {
   }
 });
 
-// POST /v1/moderation/queue/:id/resolve
-router.post("/queue/:id/resolve", async (req, res) => {
+// POST /v1/moderation/queue/:id/resolve (admin/moderator only)
+router.post("/queue/:id/resolve", requireModerator, async (req, res) => {
   try {
     const { id } = req.params;
     const status = String(req.body?.status ?? "resolved").trim().toLowerCase();
@@ -183,6 +184,10 @@ router.post("/queue/:id/resolve", async (req, res) => {
         );
       }
     }
+
+    console.info(
+      `[MODERATION RESOLVE] by=${req.user.id} (${req.user.role}) item=${item.id} status=${status} unsuspend=${unsuspend}`
+    );
 
     res.json({ ok: true, item });
   } catch (err) {
