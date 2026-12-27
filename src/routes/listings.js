@@ -1,8 +1,26 @@
 import crypto from "crypto";
 import { Router } from "express";
 import { pool } from "../db.js";
+import { moderateWithGemini } from "../services/geminiModeration.js";
 
 const router = Router();
+
+const blockedListingPatterns = [
+  "seed phrase",
+  "recovery phrase",
+  "bankid code",
+  "bankid-kod",
+  "send gift card",
+  "wire transfer only",
+  "telegram only",
+  "whatsapp escrow"
+];
+
+function containsBlockedListingContent(text) {
+  if (!text || typeof text !== "string") return false;
+  const lower = text.toLowerCase();
+  return blockedListingPatterns.some((pattern) => lower.includes(pattern));
+}
 
 function mapListingRow(row) {
   return {
@@ -31,7 +49,7 @@ router.get("/:roomId/listings", async (req, res) => {
     res.json(rows.map(mapListingRow));
   } catch (err) {
     console.error("GET listings error:", err);
-    res.status(500).json({ error: "Kunde inte hämta annonser." });
+    res.status(500).json({ error: "Could not fetch listings." });
   }
 });
 
@@ -47,11 +65,42 @@ router.post("/:roomId/listings", async (req, res) => {
       condition = "",
       description = "",
       imageUploadKey = null,
-      sellerHandle = "Du",
+      sellerHandle = "You",
     } = req.body ?? {};
 
     if (!title || typeof title !== "string" || !title.trim()) {
-      return res.status(400).json({ error: "Titel saknas." });
+      return res.status(400).json({ error: "Title is required." });
+    }
+
+    const cleanTitle = title.trim();
+    const cleanDescription = String(description).trim();
+    const combinedText = `${cleanTitle}\n${cleanDescription}`;
+
+    // 1. Snabb regelkoll (0 ms)
+    if (containsBlockedListingContent(combinedText)) {
+      return res.status(422).json({
+        error: "Blocked by automated safety screening. Remove payment/credential requests and try again.",
+        category: "scam",
+      });
+    }
+
+    // 2. AI-moderering via Gemini
+    const verdict = await moderateWithGemini({
+      kind: "listing",
+      text: combinedText,
+      metadata: {
+        roomId,
+        type,
+        priceSEK: Math.max(0, Number(priceSEK) || 0),
+        userId: req.user?.id ?? null,
+      },
+    });
+
+    if (verdict?.action === "block") {
+      return res.status(422).json({
+        error: verdict.reason || "Listing blocked by AI safety moderation.",
+        category: verdict.category || "safety",
+      });
     }
 
     const normalizedType = type === "buy" ? "buy" : "sell";
@@ -69,21 +118,27 @@ router.post("/:roomId/listings", async (req, res) => {
         id,
         roomId,
         normalizedType,
-        title.trim(),
+        cleanTitle,
         Math.max(0, Number(priceSEK) || 0),
         String(location).trim(),
         String(condition).trim(),
-        String(sellerHandle).trim() || "Du",
+        String(sellerHandle).trim() || "You",
         userId,
-        String(description).trim(),
+        cleanDescription,
         imageUploadKey,
       ]
     );
 
-    res.status(201).json(mapListingRow(rows[0]));
+    const responsePayload = mapListingRow(rows[0]);
+    if (verdict?.action === "flag") {
+      responsePayload.moderationFlagged = true;
+      responsePayload.moderationCategory = verdict.category || "flag";
+    }
+
+    res.status(201).json(responsePayload);
   } catch (err) {
     console.error("POST listing error:", err);
-    res.status(500).json({ error: "Kunde inte skapa annons." });
+    res.status(500).json({ error: "Could not create listing." });
   }
 });
 
@@ -102,13 +157,13 @@ router.patch("/:roomId/listings/:listingId/sold", async (req, res) => {
     );
 
     if (rows.length === 0) {
-      return res.status(404).json({ error: "Annons hittades inte." });
+      return res.status(404).json({ error: "Listing not found." });
     }
 
     res.json(mapListingRow(rows[0]));
   } catch (err) {
     console.error("PATCH sold error:", err);
-    res.status(500).json({ error: "Kunde inte uppdatera såld-status." });
+    res.status(500).json({ error: "Could not update sold status." });
   }
 });
 
