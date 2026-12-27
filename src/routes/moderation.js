@@ -5,12 +5,16 @@ import { moderateWithGemini } from "../services/geminiModeration.js";
 
 const router = Router();
 
+const REPORT_ESCALATION_THRESHOLD = 3;
+
 // POST /v1/moderation/reports
 router.post("/reports", async (req, res) => {
   try {
     const targetTitle = String(req.body?.targetTitle ?? "").trim();
     const reason = String(req.body?.reason ?? "").trim();
     const details = String(req.body?.details ?? "").trim();
+    const targetType = String(req.body?.targetType ?? "general").trim().toLowerCase(); // "listing", "chat", "post", "live", "video", "general"
+    const targetId = String(req.body?.targetId ?? targetTitle).trim();
 
     if (!targetTitle || !reason) {
       return res.status(400).json({ error: "targetTitle and reason are required." });
@@ -25,19 +29,57 @@ router.post("/reports", async (req, res) => {
       [id, reporterUserId, targetTitle, reason, details]
     );
 
+    // Räkna anmälningar mot samma mål senaste timmen
+    const { rows: countRows } = await pool.query(
+      `SELECT COUNT(*)::int AS report_count,
+              STRING_AGG(reason || ': ' || details, E'\n') AS combined_reports
+       FROM reports
+       WHERE target_title = $1
+         AND created_at >= NOW() - INTERVAL '60 minutes'`,
+      [targetTitle]
+    );
+
+    const reportCount = countRows[0]?.report_count ?? 1;
+    const combinedReports = countRows[0]?.combined_reports ?? (details || reason);
+    const isStreamOrVideo = targetType === "live" || targetType === "video";
+
+    // För live/video: eskalera till Gemini först när tröskeln nås
+    if (isStreamOrVideo && reportCount < REPORT_ESCALATION_THRESHOLD) {
+      return res.status(201).json({
+        ok: true,
+        id,
+        reportCount,
+        escalated: false,
+        autoSuspended: false,
+      });
+    }
+
     // Triage rapporten med Gemini AI
     const verdict = await moderateWithGemini({
-      kind: "report",
-      text: details || reason,
+      kind: isStreamOrVideo ? "mass_reported_stream" : "report",
+      text: isStreamOrVideo ? combinedReports : details || reason,
       metadata: {
         reportId: id,
+        targetType,
+        targetId,
         targetTitle,
         reason,
+        reportCount,
         reporterUserId,
       },
     });
 
-    if (verdict?.action === "block" || verdict?.category === "grooming_risk") {
+    const autoSuspend =
+      isStreamOrVideo &&
+      (verdict?.action === "block" || (reportCount >= 5 && Number(verdict?.riskScore) >= 0.7));
+
+    if (autoSuspend) {
+      console.warn(
+        `[AUTO-SUSPEND] ${targetType} "${targetTitle}" (${reportCount} reports) category=${verdict.category} score=${verdict.riskScore} reason="${verdict.reason}"`
+      );
+      // När du lägger till live_streams/videos-tabeller kan du pausa dem här:
+      // await pool.query(`UPDATE live_streams SET is_suspended = TRUE WHERE id = $1`, [targetId]);
+    } else if (verdict?.action === "block" || verdict?.category === "grooming_risk") {
       console.warn(
         `[HIGH PRIORITY REPORT] ${id} target="${targetTitle}" category=${verdict.category} score=${verdict.riskScore} reason="${verdict.reason}"`
       );
@@ -46,6 +88,9 @@ router.post("/reports", async (req, res) => {
     res.status(201).json({
       ok: true,
       id,
+      reportCount,
+      escalated: true,
+      autoSuspended: autoSuspend,
       moderation: verdict,
     });
   } catch (err) {
