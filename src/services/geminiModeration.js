@@ -15,7 +15,7 @@ const MODERATION_SCHEMA = {
   required: ["action", "riskScore", "category", "reason"]
 };
 
-export async function moderateWithGemini({ kind, text, metadata = {} }) {
+export async function moderateWithGemini({ kind, text, metadata = {}, image = null }) {
   if (!GEMINI_API_KEY) {
     // Fail-safe fallback om env saknas i lokal dev
     return { action: "allow", riskScore: 0, category: "clean", reason: "Gemini key not configured" };
@@ -25,7 +25,7 @@ export async function moderateWithGemini({ kind, text, metadata = {} }) {
 
   const prompt = [
     "You are the safety moderator for a marketplace and community app called The Rooms.",
-    "Evaluate the content for scams, off-platform payment/credential phishing, grooming/minor solicitation, hate/harassment, illegal/prohibited items, and spam.",
+    "Evaluate the content (and attached image/thumbnail if provided) for scams, off-platform payment/credential phishing, grooming/minor solicitation, hate/harassment, illegal/prohibited items, and spam.",
     "Return 'block' for severe scams, grooming/solicitation, or clearly illegal/credential requests.",
     "Return 'flag' for borderline suspicious links or pressure to move off-platform.",
     "Return 'allow' for normal listings and chat messages.",
@@ -33,6 +33,17 @@ export async function moderateWithGemini({ kind, text, metadata = {} }) {
     `Metadata: ${JSON.stringify(metadata)}`,
     `Text:\n${text}`
   ].join("\n\n");
+
+  const parts = [{ text: prompt }];
+
+  if (image?.data) {
+    parts.push({
+      inlineData: {
+        mimeType: image.mimeType || "image/jpeg",
+        data: image.data
+      }
+    });
+  }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
@@ -43,7 +54,7 @@ export async function moderateWithGemini({ kind, text, metadata = {} }) {
       headers: { "Content-Type": "application/json" },
       signal: controller.signal,
       body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        contents: [{ role: "user", parts }],
         generationConfig: {
           temperature: 0.1,
           responseMimeType: "application/json",
