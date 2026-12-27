@@ -1,8 +1,34 @@
 import crypto from "crypto";
 import { Router } from "express";
 import { pool } from "../db.js";
+import { moderateWithGemini } from "../services/geminiModeration.js";
 
 const router = Router();
+
+const blockedChatPatterns = [
+  "seed phrase",
+  "recovery phrase",
+  "bankid code",
+  "bankid-kod",
+  "send gift card",
+  "wire transfer only",
+  "telegram only",
+  "whatsapp escrow",
+  "add me on snap",
+  "move to telegram",
+  "move to whatsapp",
+  "don't tell your parents",
+  "dont tell your parents",
+  "keep this secret",
+  "berätta inte för dina föräldrar",
+  "håll det hemligt",
+];
+
+function containsBlockedChatContent(text) {
+  if (!text || typeof text !== "string") return false;
+  const lower = text.toLowerCase();
+  return blockedChatPatterns.some((pattern) => lower.includes(pattern));
+}
 
 function mapMessageRow(row, currentUserId = null) {
   return {
@@ -32,7 +58,7 @@ router.get("/:listingId/messages", async (req, res) => {
     res.json(rows.map((r) => mapMessageRow(r, currentUserId)));
   } catch (err) {
     console.error("GET messages error:", err);
-    res.status(500).json({ error: "Kunde inte hämta meddelanden." });
+    res.status(500).json({ error: "Could not fetch messages." });
   }
 });
 
@@ -42,11 +68,36 @@ router.post("/:listingId/messages", async (req, res) => {
     const { listingId } = req.params;
     const text = String(req.body?.text ?? "").trim();
     if (!text) {
-      return res.status(400).json({ error: "Meddelandet är tomt." });
+      return res.status(400).json({ error: "Message cannot be empty." });
     }
 
-    const senderHandle = String(req.body?.senderHandle ?? req.user?.handle ?? "Du").trim() || "Du";
+    if (containsBlockedChatContent(text)) {
+      return res.status(422).json({
+        error: "Message blocked by automated safety screening.",
+        category: "safety",
+      });
+    }
+
+    const senderHandle = String(req.body?.senderHandle ?? req.user?.handle ?? "You").trim() || "You";
     const senderUserId = req.user?.id ?? null;
+
+    const verdict = await moderateWithGemini({
+      kind: "chat_message",
+      text,
+      metadata: {
+        listingId,
+        senderHandle,
+        senderUserId,
+      },
+    });
+
+    if (verdict?.action === "block") {
+      return res.status(422).json({
+        error: verdict.reason || "Message blocked by AI safety moderation.",
+        category: verdict.category || "safety",
+      });
+    }
+
     const id = `msg_${crypto.randomUUID()}`;
 
     const { rows } = await pool.query(
@@ -56,10 +107,16 @@ router.post("/:listingId/messages", async (req, res) => {
       [id, listingId, senderHandle, senderUserId, text]
     );
 
-    res.status(201).json(mapMessageRow(rows[0], senderUserId));
+    const mapped = mapMessageRow(rows[0], senderUserId);
+    if (verdict?.action === "flag") {
+      mapped.moderationFlagged = true;
+      mapped.moderationCategory = verdict.category || "flag";
+    }
+
+    res.status(201).json(mapped);
   } catch (err) {
     console.error("POST message error:", err);
-    res.status(500).json({ error: "Kunde inte skicka meddelande." });
+    res.status(500).json({ error: "Could not send message." });
   }
 });
 
