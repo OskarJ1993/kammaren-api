@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { Router } from "express";
 import { pool } from "../db.js";
+import { moderateWithGemini } from "../services/geminiModeration.js";
 
 const router = Router();
 
@@ -12,7 +13,7 @@ router.post("/reports", async (req, res) => {
     const details = String(req.body?.details ?? "").trim();
 
     if (!targetTitle || !reason) {
-      return res.status(400).json({ error: "targetTitle och reason krävs." });
+      return res.status(400).json({ error: "targetTitle and reason are required." });
     }
 
     const id = `rep_${crypto.randomUUID()}`;
@@ -24,10 +25,32 @@ router.post("/reports", async (req, res) => {
       [id, reporterUserId, targetTitle, reason, details]
     );
 
-    res.status(201).json({ ok: true, id });
+    // Triage rapporten med Gemini AI
+    const verdict = await moderateWithGemini({
+      kind: "report",
+      text: details || reason,
+      metadata: {
+        reportId: id,
+        targetTitle,
+        reason,
+        reporterUserId,
+      },
+    });
+
+    if (verdict?.action === "block" || verdict?.category === "grooming_risk") {
+      console.warn(
+        `[HIGH PRIORITY REPORT] ${id} target="${targetTitle}" category=${verdict.category} score=${verdict.riskScore} reason="${verdict.reason}"`
+      );
+    }
+
+    res.status(201).json({
+      ok: true,
+      id,
+      moderation: verdict,
+    });
   } catch (err) {
     console.error("POST report error:", err);
-    res.status(500).json({ error: "Kunde inte spara rapport." });
+    res.status(500).json({ error: "Could not save report." });
   }
 });
 
@@ -46,7 +69,7 @@ router.get("/blocks", async (req, res) => {
     res.json({ blockedHandles: rows.map((r) => r.blocked_handle) });
   } catch (err) {
     console.error("GET blocks error:", err);
-    res.status(500).json({ error: "Kunde inte hämta blocklista." });
+    res.status(500).json({ error: "Could not fetch block list." });
   }
 });
 
@@ -55,7 +78,7 @@ router.post("/blocks", async (req, res) => {
   const userId = req.user?.id;
   const blockedHandle = String(req.body?.handle ?? "").trim();
   if (!blockedHandle) {
-    return res.status(400).json({ error: "handle saknas." });
+    return res.status(400).json({ error: "handle is required." });
   }
 
   if (!userId) {
@@ -72,7 +95,7 @@ router.post("/blocks", async (req, res) => {
     res.status(201).json({ ok: true, handle: blockedHandle });
   } catch (err) {
     console.error("POST block error:", err);
-    res.status(500).json({ error: "Kunde inte blockera användare." });
+    res.status(500).json({ error: "Could not block user." });
   }
 });
 
