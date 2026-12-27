@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { Router } from "express";
 import { pool } from "../db.js";
 import { moderateWithGemini } from "../services/geminiModeration.js";
+import { recordModerationOutcome } from "../services/moderationQueue.js";
 
 const router = Router();
 
@@ -36,6 +37,8 @@ function mapMessageRow(row, currentUserId = null) {
     listingId: row.listing_id,
     senderHandle: row.sender_handle,
     text: row.body,
+    isFlagged: Boolean(row.is_flagged),
+    isSuspended: Boolean(row.is_suspended),
     timestamp: new Date(row.created_at).toLocaleTimeString("sv-SE", {
       hour: "2-digit",
       minute: "2-digit",
@@ -51,6 +54,7 @@ router.get("/:listingId/messages", async (req, res) => {
     const { rows } = await pool.query(
       `SELECT * FROM listing_messages
        WHERE listing_id = $1
+         AND is_suspended = FALSE
        ORDER BY created_at ASC`,
       [listingId]
     );
@@ -71,15 +75,29 @@ router.post("/:listingId/messages", async (req, res) => {
       return res.status(400).json({ error: "Message cannot be empty." });
     }
 
-    if (containsBlockedChatContent(text)) {
-      return res.status(422).json({
-        error: "Message blocked by automated safety screening.",
-        category: "safety",
-      });
-    }
-
     const senderHandle = String(req.body?.senderHandle ?? req.user?.handle ?? "You").trim() || "You";
     const senderUserId = req.user?.id ?? null;
+    const id = `msg_${crypto.randomUUID()}`;
+
+    if (containsBlockedChatContent(text)) {
+      const ruleVerdict = {
+        action: "block",
+        category: "safety",
+        riskScore: 1,
+        reason: "Message blocked by automated safety screening.",
+      };
+      await recordModerationOutcome({
+        targetType: "message",
+        targetId: id,
+        targetTitle: senderHandle,
+        verdict: ruleVerdict,
+      });
+
+      return res.status(422).json({
+        error: ruleVerdict.reason,
+        category: ruleVerdict.category,
+      });
+    }
 
     const verdict = await moderateWithGemini({
       kind: "chat_message",
@@ -91,24 +109,44 @@ router.post("/:listingId/messages", async (req, res) => {
       },
     });
 
-    if (verdict?.action === "block") {
+    const isFlagged = verdict?.action === "flag";
+    const isBlocked = verdict?.action === "block";
+
+    await pool.query(
+      `INSERT INTO listing_messages (
+         id, listing_id, sender_handle, sender_user_id, body,
+         is_flagged, is_suspended, moderation_reason
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        id,
+        listingId,
+        senderHandle,
+        senderUserId,
+        text,
+        isFlagged || isBlocked,
+        isBlocked,
+        String(verdict?.reason || ""),
+      ]
+    );
+
+    await recordModerationOutcome({
+      targetType: "message",
+      targetId: id,
+      targetTitle: senderHandle,
+      verdict,
+    });
+
+    if (isBlocked) {
       return res.status(422).json({
         error: verdict.reason || "Message blocked by AI safety moderation.",
         category: verdict.category || "safety",
       });
     }
 
-    const id = `msg_${crypto.randomUUID()}`;
-
-    const { rows } = await pool.query(
-      `INSERT INTO listing_messages (id, listing_id, sender_handle, sender_user_id, body)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING *`,
-      [id, listingId, senderHandle, senderUserId, text]
-    );
-
+    const { rows } = await pool.query(`SELECT * FROM listing_messages WHERE id = $1`, [id]);
     const mapped = mapMessageRow(rows[0], senderUserId);
-    if (verdict?.action === "flag") {
+    if (isFlagged) {
       mapped.moderationFlagged = true;
       mapped.moderationCategory = verdict.category || "flag";
     }
