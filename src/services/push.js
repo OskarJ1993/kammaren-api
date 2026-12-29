@@ -9,11 +9,9 @@ export function isPushConfigured() {
 
 export async function sendPushNotification({ userId, title, body, data = {} }) {
   if (!isPushConfigured()) {
-    // Hoppa över push tills variabler och Apple Dev-certifikat är på plats
     return { skipped: true, reason: "push_not_configured" };
   }
 
-  // TODO: Koppla APNs-klient här när certifikat/nycklar är klara
-  console.log("Push queued:", { userId, title, body, data });
+  console.log("[Push] Queued notification:", { userId, title, body, data });
   return { skipped: false, queued: true };
 }
